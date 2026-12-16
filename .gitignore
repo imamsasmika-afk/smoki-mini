@@ -1,0 +1,8 @@
+node_modules/
+sessions/
+auth_session/
+.tmp_media/
+saved_photos/
+saved_videos/
+*.log
+.env

@@ -1,0 +1,1592 @@
+1: import fs from "fs";
+2: import path from "path";
+3: import { execFile } from "child_process";
+4: import { promisify } from "util";
+5: import makeWASocket, {
+6:   useMultiFileAuthState,
+7:   DisconnectReason,
+8:   fetchLatestBaileysVersion,
+9:   downloadContentFromMessage
+10: } from "@whiskeysockets/baileys";
+11: import pino from "pino";
+12: import readline from "readline";
+13: import { config } from "./config.js";
+14: import { loadSettings, saveSettings } from "./settings.js";
+15: import { loadBlockedChats, saveBlockedChats } from "./blocked_chats.js";
+16: 
+17: const execFileAsync = promisify(execFile);
+18: 
+19: const rl = readline.createInterface({
+20:   input: process.stdin,
+21:   output: process.stdout
+22: });
+23: const question = (q) => new Promise((res) => rl.question(q, res));
+24: 
+25: const SAVED_PHOTO_DIR = path.resolve("./saved_photos");
+26: const SAVED_VIDEO_DIR = path.resolve("./saved_videos");
+27: const TMP_DIR = path.resolve("./.tmp_media");
+28: 
+29: for (const dir of [SAVED_PHOTO_DIR, SAVED_VIDEO_DIR, TMP_DIR]) {
+30:   if (!fs.existsSync(dir)) {
+31:     fs.mkdirSync(dir, { recursive: true });
+32:   }
+33: }
+34: 
+35: const MENU_PHOTO_CANDIDATES = [
+36:   path.resolve("./assets/menu.jpg"),
+37:   path.resolve("./assets/menu.jpeg"),
+38:   path.resolve("./assets/menu.png"),
+39:   path.resolve("./menu.jpg"),
+40:   path.resolve("./menu.png")
+41: ];
+42: 
+43: const FALLBACK_MENU_PHOTO_URL = "https://picsum.photos/1200/675";
+44: 
+45: let botSettings = loadSettings();
+46: let blockedChats = loadBlockedChats();
+47: let onlineInterval = null;
+48: const startTime = Date.now();
+49: const chatHistory = new Map();
+50: const messageCache = new Map();
+51: const statusMediaCache = new Map();
+52: const viewOnceCache = new Map();
+53: 
+54: 
+55: 
+56: 
+57: 
+58: 
+59: 
+60: const POWERED_BY_FOOTER = "\n\n_powred by smoki mini_";
+61: function withPoweredBy(rawText) {
+62:   const textVal = String(rawText ?? "");
+63:   if (!textVal.trim() || textVal.includes("powred by smoki mini")) return textVal;
+64:   return textVal + POWERED_BY_FOOTER;
+65: }
+66: 
+67: const SMOKI_FOOTER = "\n\n_powred by smoki mini_";
+68: function appendSmokiFooter(rawText) {
+69:   const val = String(rawText ?? "");
+70:   if (!val.trim() || val.includes("powred by smoki mini")) return val;
+71:   return val + SMOKI_FOOTER;
+72: }
+73: 
+74: function formatUptime(ms) {
+75:   const totalSec = Math.floor(ms / 1000);
+76:   const h = Math.floor(totalSec / 3600);
+77:   const m = Math.floor((totalSec % 3600) / 60);
+78:   const s = totalSec % 60;
+79:   return `${h}h ${m}m ${s}s`;
+80: }
+81: 
+82: function normalizeUserId(jid = "") {
+83:   return String(jid).split("@")[0].split(":")[0].replace(/[^0-9]/g, "");
+84: }
+85: 
+86: function toUserJid(rawJid = "") {
+87:   const num = normalizeUserId(rawJid);
+88:   return num ? `${num}@s.whatsapp.net` : null;
+89: }
+90: 
+91: function normalizeChatJid(rawInput = "", currentFrom = "") {
+92:   const trimmed = (rawInput || "").trim();
+93:   if (!trimmed || ["here", "this", "chat"].includes(trimmed.toLowerCase())) {
+94:     return currentFrom;
+95:   }
+96:   if (trimmed.endsWith("@s.whatsapp.net") || trimmed.endsWith("@g.us") || trimmed.endsWith("@lid")) {
+97:     return trimmed;
+98:   }
+99:   const digits = normalizeUserId(trimmed);
+100:   if (!digits) return null;
+101:   return `${digits}@s.whatsapp.net`;
+102: }
+103: 
+104: function isChatBlocked(jid = "") {
+105:   if (!jid) return false;
+106:   if (blockedChats.includes(jid)) return true;
+107:   const targetNum = normalizeUserId(jid);
+108:   if (!targetNum) return false;
+109:   return blockedChats.some((b) => normalizeUserId(b) === targetNum);
+110: }
+111: 
+112: function getLinkedTargetJid(sock) {
+113:   const rawId = sock?.user?.id || "";
+114:   const num = normalizeUserId(rawId);
+115:   return num ? `${num}@s.whatsapp.net` : null;
+116: }
+117: 
+118: function isLinkedAccountUser(sock, msg) {
+119:   if (msg?.key?.fromMe === true) return true;
+120: 
+121:   const senderRaw = msg?.key?.participant || msg?.key?.remoteJid || "";
+122:   const senderId = normalizeUserId(senderRaw);
+123:   const linkedPhoneId = normalizeUserId(sock?.user?.id || "");
+124:   const linkedLidId = normalizeUserId(sock?.user?.lid || "");
+125: 
+126:   if (!senderId) return false;
+127:   if (linkedPhoneId && senderId === linkedPhoneId) return true;
+128:   if (linkedLidId && senderId === linkedLidId) return true;
+129: 
+130:   return false;
+131: }
+132: 
+133: function extractText(message) {
+134:   if (!message) return "";
+135:   return (
+136:     message.conversation ||
+137:     message.extendedTextMessage?.text ||
+138:     message.imageMessage?.caption ||
+139:     message.videoMessage?.caption ||
+140:     message.ephemeralMessage?.message?.conversation ||
+141:     message.ephemeralMessage?.message?.extendedTextMessage?.text ||
+142:     message.ephemeralMessage?.message?.imageMessage?.caption ||
+143:     message.ephemeralMessage?.message?.videoMessage?.caption ||
+144:     message.viewOnceMessage?.message?.conversation ||
+145:     message.viewOnceMessage?.message?.extendedTextMessage?.text ||
+146:     message.viewOnceMessage?.message?.imageMessage?.caption ||
+147:     message.viewOnceMessage?.message?.videoMessage?.caption ||
+148:     message.viewOnceMessageV2?.message?.conversation ||
+149:     message.viewOnceMessageV2?.message?.extendedTextMessage?.text ||
+150:     message.viewOnceMessageV2?.message?.imageMessage?.caption ||
+151:     message.viewOnceMessageV2?.message?.videoMessage?.caption ||
+152:     ""
+153:   );
+154: }
+155: 
+156: 
+157: function getContextInfo(msg) {
+158:   return (
+159:     msg.message?.extendedTextMessage?.contextInfo ||
+160:     msg.message?.imageMessage?.contextInfo ||
+161:     msg.message?.videoMessage?.contextInfo ||
+162:     msg.message?.stickerMessage?.contextInfo ||
+163:     null
+164: 
+165: 
+166:   );
+167: }
+168: function getQuotedText(msg) {
+169:   const quoted = getContextInfo(msg)?.quotedMessage;
+170:   if (!quoted) return "";
+171:   return extractText(quoted).trim();
+172: }
+173: 
+174: function findImageMessage(message) {
+175:   if (!message) return null;
+176:   const candidates = [
+177:     message.imageMessage,
+178:     message.viewOnceMessage?.message?.imageMessage,
+179:     message.viewOnceMessageV2?.message?.imageMessage,
+180:     message.viewOnceMessageV2Extension?.message?.imageMessage,
+181:     message.ephemeralMessage?.message?.imageMessage,
+182:     message.ephemeralMessage?.message?.viewOnceMessage?.message?.imageMessage,
+183:     message.ephemeralMessage?.message?.viewOnceMessageV2?.message?.imageMessage
+184:   ];
+185:   return candidates.find((img) => Boolean(img)) || null;
+186: }
+187: 
+188: function findVideoMessage(message) {
+189:   if (!message) return null;
+190:   const candidates = [
+191:     message.videoMessage,
+192:     message.viewOnceMessage?.message?.videoMessage,
+193:     message.viewOnceMessageV2?.message?.videoMessage,
+194:     message.viewOnceMessageV2Extension?.message?.videoMessage,
+195:     message.ephemeralMessage?.message?.videoMessage,
+196:     message.ephemeralMessage?.message?.viewOnceMessage?.message?.videoMessage,
+197:     message.ephemeralMessage?.message?.viewOnceMessageV2?.message?.videoMessage
+198:   ];
+199:   return candidates.find((vid) => Boolean(vid)) || null;
+200: }
+201: 
+202: function findStickerMessage(message) {
+203:   if (!message) return null;
+204:   return (
+205:     message.stickerMessage ||
+206:     message.ephemeralMessage?.message?.stickerMessage ||
+207:     null
+208: 
+209:   );
+210: }
+211: 
+212: function findViewOnceImageMessage(message) {
+213:   if (!message) return null;
+214:   const candidates = [
+215:     message.viewOnceMessage?.message?.imageMessage,
+216:     message.viewOnceMessageV2?.message?.imageMessage,
+217:     message.viewOnceMessageV2Extension?.message?.imageMessage,
+218:     message.ephemeralMessage?.message?.viewOnceMessage?.message?.imageMessage,
+219:     message.ephemeralMessage?.message?.viewOnceMessageV2?.message?.imageMessage,
+220:     message.ephemeralMessage?.message?.viewOnceMessageV2Extension?.message?.imageMessage,
+221:     message.imageMessage?.viewOnce ? message.imageMessage : null
+222:   ];
+223:   return candidates.find((img) => img && (img.url || img.directPath || img.mediaKey)) || candidates.find((img) => Boolean(img)) || null;
+224: }
+225: 
+226: function getQuotedImageMessage(msg) {
+227:   const ctx = getContextInfo(msg);
+228:   if (!ctx?.quotedMessage) return null;
+229:   return findImageMessage(ctx.quotedMessage);
+230: }
+231: 
+232: function getQuotedStickerMessage(msg) {
+233:   const ctx = getContextInfo(msg);
+234:   if (!ctx?.quotedMessage) return null;
+235:   return findStickerMessage(ctx.quotedMessage);
+236: }
+237: 
+238: async function streamToBuffer(stream) {
+239:   const chunks = [];
+240:   for await (const chunk of stream) {
+241:     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+242:   }
+243:   return Buffer.concat(chunks);
+244: }
+245: 
+246: async function imageToWebpBuffer(imageBuf) {
+247:   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+248:   const inPath = path.join(TMP_DIR, `in_${stamp}.jpg`);
+249:   const outPath = path.join(TMP_DIR, `out_${stamp}.webp`);
+250:   fs.writeFileSync(inPath, imageBuf);
+251: 
+252:   try {
+253:     await execFileAsync("ffmpeg", [
+254:       "-y",
+255:       "-i",
+256:       inPath,
+257:       "-vf",
+258:       "scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
+259:       "-c:v",
+260:       "libwebp",
+261:       "-lossless",
+262:       "0",
+263:       "-q:v",
+264:       "80",
+265:       "-preset",
+266:       "default",
+267:       "-loop",
+268:       "0",
+269:       "-an",
+270:       "-fps_mode",
+271:       "passthrough",
+272:       outPath
+273:     ]);
+274:     if (fs.existsSync(outPath)) {
+275:       const webpBuf = fs.readFileSync(outPath);
+276:       if (webpBuf.length > 100) return webpBuf;
+277:     }
+278:   } catch (err) {
+279:     console.error("[FFMPEG STICKER ERROR]:", err.message);
+280:   } finally {
+281:     try { if (fs.existsSync(inPath)) fs.unlinkSync(inPath); } catch {}
+282:     try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
+283:   }
+284: 
+285:   return null;
+286: }
+287: 
+288: async function webpToPngBuffer(webpBuf) {
+289:   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+290:   const inPath = path.join(TMP_DIR, `in_${stamp}.webp`);
+291:   const outPath = path.join(TMP_DIR, `out_${stamp}.png`);
+292:   fs.writeFileSync(inPath, webpBuf);
+293: 
+294:   try {
+295:     await execFileAsync("ffmpeg", ["-y", "-i", inPath, outPath]);
+296:     if (fs.existsSync(outPath)) {
+297:       const pngBuf = fs.readFileSync(outPath);
+298:       if (pngBuf.length > 0) return pngBuf;
+299:     }
+300:   } catch {}
+301:   finally {
+302:     try { if (fs.existsSync(inPath)) fs.unlinkSync(inPath); } catch {}
+303:     try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
+304:   }
+305: 
+306:   return null;
+307: }
+308: 
+309: async function handlePhotoToSticker(sock, msg, from) {
+310:   const quotedId = ctx?.stanzaId || "";
+311:   const quotedVo = ctx?.quotedMessage ? findViewOnceImageMessage(ctx.quotedMessage) : null;
+312:   if (quotedVo && hasDownloadableMedia(quotedVo)) {
+313:     try {
+314:       const buffer = await safeDownloadImage(quotedVo);
+315:       const fileName = `smoki_${Date.now()}.jpg`;
+316:       fs.writeFileSync(path.join(SAVED_PHOTO_DIR, fileName), buffer);
+317:       await sock.sendMessage(
+318:         from,
+319:         {
+320:           image: buffer,
+321:           caption: `💾 *Photo Saved!*\nFile: \`${fileName}\`\nFolder: \`./saved_photos\``
+322:         },
+323:         { quoted: msg }
+324: 
+325:       return;
+326:     } catch (err) {
+327:       console.error("[SAVE VO ERROR]:", err);
+328:     }
+329:   }
+330: 
+331:   if (quotedId && viewOnceCache.has(quotedId)) {
+332:     const cached = viewOnceCache.get(quotedId);
+333:     const fileName = `smoki_${Date.now()}.jpg`;
+334:     fs.writeFileSync(path.join(SAVED_PHOTO_DIR, fileName), cached.buffer);
+335:     await sock.sendMessage(
+336:       from,
+337:       {
+338:         image: cached.buffer,
+339:         caption: `💾 *Photo Saved!*\nFile: \`${fileName}\`\nFolder: \`./saved_photos\``
+340:       },
+341:       { quoted: msg }
+342: 
+343:     return;
+344:   }
+345: 
+346:   const targetImg = getQuotedImageMessage(msg) || findImageMessage(msg.message);
+347:   if (!targetImg) {
+348:     await sock.sendMessage(from, { text: `Reply to a photo using \`${config.prefix}s\` or \`${config.prefix}sticker\`.` },)
+349:       { quoted: msg }
+350: 
+351:     return;
+352:   }
+353: 
+354:   try {
+355:     const stream = await downloadContentFromMessage(targetImg, "image");
+356:     const imgBuf = await streamToBuffer(stream);
+357:     const webpBuf = await imageToWebpBuffer(imgBuf);
+358: 
+359:     if (!webpBuf) {
+360:       await sock.sendMessage(from, { text: `⚠️ Sticker hadanna Termux wala \`ffmpeg\` one. Run: \`pkg install ffmpeg libwebp\``},)
+361:         { quoted: msg }
+362: 
+363:       return;
+364:     }
+365: 
+366:     await sock.sendMessage(from, { sticker: webpBuf }, { quoted: msg });
+367:   } catch (err) {
+368:     console.error("[STICKER ERROR]:", err.message);
+369:     await sock.sendMessage(from, { text: `❌ Sticker conversion failed: ${err.message}` }, { quoted: msg });
+370:   }
+371: }
+372: 
+373: async function handleStickerToPhoto(sock, msg, from) {
+374:   const targetSticker = getQuotedStickerMessage(msg) || findStickerMessage(msg.message);
+375:   if (!targetSticker) {
+376:     await sock.sendMessage(from, { text: `Reply to a sticker with \`${config.prefix}toimg\` to convert it to a photo.` },)
+377:       { quoted: msg }
+378: 
+379:     return;
+380:   }
+381: 
+382:   try {
+383:     const stream = await downloadContentFromMessage(targetSticker, "sticker");
+384:     const stickerBuf = await streamToBuffer(stream);
+385:     const pngBuf = await webpToPngBuffer(stickerBuf);
+386: 
+387:     await sock.sendMessage(
+388:       from,
+389:       {
+390:         image: pngBuf || stickerBuf,
+391:         caption: `🖼️ *Sticker -> Photo*`
+392:       },
+393:       { quoted: msg }
+394: 
+395:   } catch (err) {
+396:     console.error("[TOIMG ERROR]:", err.message);
+397:     await sock.sendMessage(from, { text: `❌ Failed to convert sticker: ${err.message}` }, { quoted: msg });
+398:   }
+399: }
+400: 
+401: async function cacheStatusMessage(msg) {
+402:   const stanzaId = msg?.key?.id;
+403:   if (!stanzaId || !msg?.message) return;
+404: 
+405:   const senderRaw = msg?.key?.participant || msg?.participant || "";
+406:   const senderJid = toUserJid(senderRaw) || senderRaw;
+407: 
+408:   const imgMsg = findImageMessage(msg.message);
+409:   const vidMsg = findVideoMessage(msg.message);
+410:   const textCaption = extractText(msg.message).trim();
+411: 
+412:   if (imgMsg) {
+413:     try {
+414:       const stream = await downloadContentFromMessage(imgMsg, "image");
+415:       const buffer = await streamToBuffer(stream);
+416:       statusMediaCache.set(stanzaId, {
+417:         type: "image",
+418:         buffer,
+419:         caption: imgMsg.caption || textCaption || "",
+420:         senderJid,
+421:         timestamp: Date.now()
+422:       });
+423:     } catch {}
+424:   } else if (vidMsg) {
+425:     try {
+426:       const stream = await downloadContentFromMessage(vidMsg, "video");
+427:       const buffer = await streamToBuffer(stream);
+428:       statusMediaCache.set(stanzaId, {
+429:         type: "video",
+430:         buffer,
+431:         caption: vidMsg.caption || textCaption || "",
+432:         senderJid,
+433:         timestamp: Date.now()
+434:       });
+435:     } catch {}
+436:   } else if (senderJid) {
+437:     statusMediaCache.set(stanzaId, {
+438:       type: "text",
+439:       text: textCaption,
+440:       senderJid,
+441:       timestamp: Date.now()
+442:     });
+443:   }
+444: 
+445:   if (statusMediaCache.size > 200) {
+446:     const oldest = statusMediaCache.keys().next().value;
+447:     statusMediaCache.delete(oldest);
+448:   }
+449: }
+450: 
+451: function getMenuPhotoBuffer() {
+452:   for (const p of MENU_PHOTO_CANDIDATES) {
+453:     if (fs.existsSync(p)) {
+454:       try {
+455:         return fs.readFileSync(p);
+456:       } catch {}
+457:     }
+458:   }
+459:   return null;
+460: }
+461: 
+462: async function fetchFallbackPhotoBuffer() {
+463:   if (typeof fetch !== "function") return null;
+464:   try {
+465:     const res = await fetch(FALLBACK_MENU_PHOTO_URL);
+466:     if (!res.ok) return null;
+467:     const arrBuf = await res.arrayBuffer();
+468:     const buf = Buffer.from(arrBuf);
+469:     return buf.length > 0 ? buf : null;
+470:   } catch {
+471:     return null;
+472:   }
+473: }
+474: 
+475: 
+476: async function searchYouTubeVideos(queryText, limit = 5) {
+477:   const cleanQuery = (queryText || "").trim();
+478:   if (!cleanQuery || typeof fetch !== "function") return [];
+479: 
+480:   try {
+481:     const url = "https://www.youtube.com/results?search_query=" + encodeURIComponent(cleanQuery);
+482:     const res = await fetch(url, {
+483:       headers: {
+484:         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+485:         "Accept-Language": "en-US,en;q=0.9"
+486:       }
+487:     });
+488:     if (!res.ok) return [];
+489:     const html = await res.text();
+490: 
+491:     const match = html.match(/var ytInitialData = (\{.*?\});<\/script>/s) ||
+492:                   html.match(/ytInitialData\s*=\s*(\{.*?\});/s);
+493:     if (!match || !match[1]) return [];
+494: 
+495:     const data = JSON.parse(match[1]);
+496:     const results = [];
+497: 
+498:     function walk(node) {
+499:       if (!node || typeof node !== "object" || results.length >= limit) return;
+500:       if (node.videoRenderer && node.videoRenderer.videoId) {
+501:         const vr = node.videoRenderer;
+502:         const vid = vr.videoId;
+503:         const title = vr.title?.runs?.map((r) => r.text).join("") || "Untitled Video";
+504:         const channel = vr.ownerText?.runs?.map((r) => r.text).join("") || vr.longBylineText?.runs?.[0]?.text || "Unknown";
+505:         const duration = vr.lengthText?.simpleText || "";
+506:         if (!results.some((item) => item.id === vid)) {
+507:           results.push({
+508:             id: vid,
+509:             title,
+510:             channel,
+511:             duration,
+512:             url: "https://youtu.be/" + vid
+513:           });
+514:         }
+515:         return;
+516:       }
+517:       if (Array.isArray(node)) {
+518:         for (const item of node) {
+519:           walk(item);
+520:           if (results.length >= limit) break;
+521:         }
+522:       } else {
+523:         for (const key of Object.keys(node)) {
+524:           walk(node[key]);
+525:           if (results.length >= limit) break;
+526:         }
+527:       }
+528:     }
+529: 
+530:     walk(data);
+531:     return results;
+532:   } catch (err) {
+533:     console.error("[YT SEARCH ERROR]:", err.message);
+534:     return [];
+535:   }
+536: }
+537: 
+538: function buildPrettyMenu(prefix, uptimeStr) {
+539:   const p = prefix;
+540:   return [
+541:     `✦•······················•✦`,
+542:     `   ✨ *${config.botName.toUpperCase()}* ✨`,
+543:     `✦•······················•✦`,
+544:     ``,
+545:     `╭─〔 🪪 *SYSTEM INFO* 〕`,
+546:     `│ 👑 *Owner:* ${config.ownerName}`,
+547:     `│ ⚡ *Prefix:* \`${p}\` _(or type \`menu\`)_`,
+548:     `│ 🕒 *Uptime:* ${uptimeStr}`,
+549:     `│ 🧠 *AI:* Smoki AI`,
+550:     `│ 🌐 *Mode:* ${botSettings.publicMode ? "PUBLIC 🌍" : "PRIVATE 🔒"}`,
+551:     `╰────────────────────`,
+552:     ``,
+553:     `╭─〔 🚀 *MAIN COMMANDS* 〕`,
+554:     `│ ▸ \`${p}ping\` — Latency check`,
+555:     `│ ▸ \`${p}alive\` — Bot status card`,
+556:     `│ ▸ \`menu\` / \`${p}menu\` — Menu with photo`,
+557:     `│ ▸ \`${p}say <text>\` — Echo message`,
+558:     `│ ▸ \`save\` (on status reply) — Save to poster chat`,
+559:     `│ ▸ \`${p}save\` — Save photo / view-once`,
+560:     `│ ▸ \`${p}sticker\` / \`${p}s\` — Photo to sticker`,
+561:     `│ ▸ \`${p}toimg\` — Sticker to photo`,
+562:     `│ ▸ \`${p}tagall [msg]\` — Tag group members`,
+563:     `╰────────────────────`,
+564:     ``,
+565:     `╭─〔 🧠 *AI & TOOLS* 〕`,
+566:     `│ ▸ \`${p}ai <text>\` — Ask Smoki AI`,
+567:     `│ ▸ \`${p}clear\` — Reset chat AI memory`,
+568:     `│ ▸ \`${p}tr <lang> [text]\` — Translate text`,
+569:     `│ ▸ \`${p}sum [text]\` — Summarize text`,
+570:     `╰────────────────────`,
+571:     ``,
+572:     `╭─〔 🛠️ *UTILITY & CHAT* 〕`,
+573:     `│ ▸ \`${p}vv\` — Unlock replied view-once`,
+574:     `│ ▸ \`${p}dp\` — Get profile picture`,
+575:     `│ ▸ \`${p}del\` — Delete replied message`,
+576:     `│ ▸ \`${p}jid\` — Show chat / user JID`,
+577:     `│ ▸ \`${p}restart\` — Restart bot process`,
+578:     `│ ▸ \`blockchat\` / \`${p}blockchat\` — Block chat`,
+579:     `│ ▸ \`unblockchat\` / \`${p}unblockchat\` — Unblock`,
+580:     `│ ▸ \`${p}blocked\` — List blocked chats`,
+581:     `╰────────────────────`,
+582:     ``,
+583:     `╭─〔 ⚙️ *SETTINGS* 〕`,
+584:     `│ ▸ \`${p}settings\` — View all toggles`,
+585:     `│ ▸ \`${p}set <opt> <on|off>\` — Switch option`,
+586:     `╰────────────────────`
+587:   ].join("\n");
+588: }
+589: 
+590: function buildPrettyAlive(prefix, uptimeStr) {
+591:   return [
+592:     `✦•······················•✦`,
+593:     `   ⚡ *${config.botName.toUpperCase()} ONLINE* ⚡`,
+594:     `✦•······················•✦`,
+595:     `│`,
+596:     `│ 👑 *Owner:* ${config.ownerName}`,
+597:     `│ 🕒 *Uptime:* ${uptimeStr}`,
+598:     `│ 🎛️ *Prefix:* \`${prefix}\``,
+599:     `│ 🌐 *Mode:* ${botSettings.publicMode ? "PUBLIC 🌍" : "PRIVATE 🔒"}`,
+600:     `│ 🧠 *AI:* Smoki AI (${botSettings.aiReply ? "ON ✅" : "OFF ❌"})`,
+601:     `│ 👁️ *View Once:* ${botSettings.viewOnce ? "ON ✅" : "OFF ❌"}`,
+602:     `│ 🛡️ *Anti-Delete:* ${botSettings.antiDelete ? "ON ✅" : "OFF ❌"}`,
+603:     `│ 🚫 *Blocked Chats:* ${blockedChats.length}`,
+604:     `│`,
+605:     `╰────────────────────────╯`
+606:   ].join("\n");
+607: }
+608: 
+609: async function sendStyledMenu(sock, from, msg) {
+610:   const caption = buildPrettyMenu(config.prefix, formatUptime(Date.now() - startTime));
+611:   const localPhoto = getMenuPhotoBuffer();
+612:   const photoBuf = localPhoto || (await fetchFallbackPhotoBuffer());
+613: 
+614:   if (photoBuf) {
+615:     await sock.sendMessage(
+616:       from,
+617:       {
+618:         image: photoBuf,
+619:         caption
+620:       },
+621:       { quoted: msg }
+622: 
+623:   } else {
+624:     await sock.sendMessage(from, { text: caption}, { quoted: msg });
+625:   }
+626: }
+627: 
+628: function startAlwaysOnline(sock) {
+629:   if (onlineInterval) {
+630:     clearInterval(onlineInterval);
+631:     onlineInterval = null;
+632:   }
+633: 
+634:   const pushPresence = async () => {
+635:     if (!botSettings.alwaysOnline) return;
+636:     try {
+637:       await sock.sendPresenceUpdate("available");
+638:     } catch {}
+639:   };
+640: 
+641:   pushPresence();
+642:   onlineInterval = setInterval(pushPresence, 25000);
+643: }
+644: 
+645: async function cacheIncomingMessage(msg, from) {
+646:   if (!botSettings.antiDelete || !msg?.key?.id || msg.key.fromMe) return;
+647:   if (isChatBlocked(from)) return;
+648: 
+649:   const sender = msg.key.participant || from;
+650:   const text = extractText(msg.message).trim();
+651:   const imgMsg = findImageMessage(msg.message);
+652: 
+653:   let imageBuffer = null;
+654:   let caption = "";
+655:   if (imgMsg) {
+656:     try {
+657:       const stream = await downloadContentFromMessage(imgMsg, "image");
+658:       imageBuffer = await streamToBuffer(stream);
+659:       caption = imgMsg.caption || "";
+660:     } catch {}
+661:   }
+662: 
+663:   if (!text && !imageBuffer) return;
+664: 
+665:   messageCache.set(msg.key.id, {
+666:     from,
+667:     sender,
+668:     text,
+669:     imageBuffer,
+670:     caption,
+671:     timestamp: Date.now()
+672:   });
+673: 
+674:   if (messageCache.size > 300) {
+675:     const oldestKey = messageCache.keys().next().value;
+676:     messageCache.delete(oldestKey);
+677:   }
+678: }
+679: 
+680: async function handleAntiDelete(sock, updates) {
+681:   if (!botSettings.antiDelete) return;
+682: 
+683:   for (const item of updates) {
+684:     const update = item?.update;
+685:     const key = item?.key;
+686:     if (!key?.id || !update) continue;
+687: 
+688:     const isRevoked =
+689:       update.message === null ||
+690:       update.messageStubType === 1 ||
+691:       update.messageStubType === 7;
+692: 
+693:     if (!isRevoked) continue;
+694: 
+695:     const cached = messageCache.get(key.id);
+696:     if (!cached) continue;
+697:     if (isChatBlocked(cached.from)) {
+698:       messageCache.delete(key.id);
+699:       continue;
+700:     }
+701: 
+702:     const targetJid = botSettings.viewOnceSelf
+703:       ? getLinkedTargetJid(sock) || cached.from
+704:       : cached.from;
+705: 
+706:     const who = cached.sender.split("@")[0];
+707:     const chatLabel = cached.from.endsWith("@g.us") ? `Chat: ${cached.from}` : "Private Chat";
+708: 
+709:     try {
+710:       if (cached.imageBuffer) {
+711:         await sock.sendMessage(targetJid, {
+712:           image: cached.imageBuffer,
+713:           caption: [
+714:             `🛡️ *Anti-Delete Photo Recovered*`,
+715:             `From: @${who}`,
+716:             `${chatLabel}`,
+717:             cached.caption ? `Caption: ${cached.caption}` : ""
+718:           ]
+719:             .filter(Boolean)
+720:             .join("\n"),
+721:           mentions: [cached.sender]
+722:         });
+723:       } else if (cached.text) {
+724:         await sock.sendMessage(targetJid, { text: [)
+725:             `🛡️ *Anti-Delete Message Recovered*`,
+726:             `From: @${who}`,
+727:             `${chatLabel}`,
+728:             `Message: ${cached.text}`
+729:           ].join("\n"),
+730:           mentions: [cached.sender]) });
+731:       }
+732:     } catch (err) {
+733:       console.error("[ANTI_DELETE ERROR]:", err.message);
+734:     } finally {
+735:       messageCache.delete(key.id);
+736:     }
+737:   }
+738: }
+739: 
+740: 
+741: function hasDownloadableMedia(mediaObj) {
+742:   return Boolean(mediaObj && (mediaObj.url || mediaObj.directPath));
+743: }
+744: 
+745: async function safeDownloadImage(mediaObj) {
+746:   if (!hasDownloadableMedia(mediaObj)) {
+747:     throw new Error("No valid media URL or directPath present in message");
+748:   }
+749:   const stream = await downloadContentFromMessage(mediaObj, "image");
+750:   return await streamToBuffer(stream);
+751: }
+752: 
+753: async function cacheViewOnceMedia(msg) {
+754:   const stanzaId = msg?.key?.id;
+755:   const fromChat = msg?.key?.remoteJid || "";
+756:   const imgMsg = findViewOnceImageMessage(msg?.message);
+757:   if (!stanzaId || !imgMsg || !hasDownloadableMedia(imgMsg)) return;
+758:   try {
+759:     const buffer = await safeDownloadImage(imgMsg);
+760:     const entry = {
+761:       buffer,
+762:       caption: imgMsg.caption || "",
+763:       from: fromChat,
+764:       timestamp: Date.now()
+765:     };
+766:     viewOnceCache.set(stanzaId, entry);
+767:     if (fromChat) {
+768:       viewOnceCache.set("latest:" + fromChat, entry);
+769:     }
+770:     if (viewOnceCache.size > 150) {
+771:       const oldest = viewOnceCache.keys().next().value;
+772:       viewOnceCache.delete(oldest);
+773:     }
+774:   } catch {}
+775: }
+776: 
+777: async function handleViewOnceAutoForward(sock, msg, from) {
+778:   if (!botSettings.viewOnce) return;
+779:   if (isChatBlocked(from)) return;
+780: 
+781:   const imgMsg = findViewOnceImageMessage(msg.message);
+782:   if (!imgMsg || !hasDownloadableMedia(imgMsg)) return;
+783: 
+784:   try {
+785:     const buffer = await safeDownloadImage(imgMsg);
+786:     const captionText = imgMsg.caption ? `\nCaption: ${imgMsg.caption}` : "";
+787:     const senderJid = msg.key.participant || from;
+788:     const destJid = botSettings.viewOnceSelf
+789:       ? getLinkedTargetJid(sock) || from
+790:       : from;
+791: 
+792:     await sock.sendMessage(
+793:       destJid,
+794:       {
+795:         image: buffer,
+796:         caption: `🔓 *View Once Photo*\nFrom: @${senderJid.split("@")[0]}${captionText}`,
+797:         mentions: [senderJid]
+798:       },
+799:       { quoted: destJid === from ? msg : undefined }
+800: 
+801:   } catch (err) {
+802:     console.error("[VIEW_ONCE ERROR]:", err.message);
+803:   }
+804: }
+805: 
+806: async function handleManualVvCommand(sock, msg, from) {
+807:   const ctx = getContextInfo(msg);
+808:   const quoted = ctx?.quotedMessage;
+809:   const quotedId = ctx?.stanzaId || "";
+810:   const imgMsg =
+811:     (quoted && (findViewOnceImageMessage(quoted) || findImageMessage(quoted))) ||
+812:     findViewOnceImageMessage(msg.message);
+813: 
+814:   if (!imgMsg && (!quotedId || !viewOnceCache.has(quotedId))) {
+815:     await sock.sendMessage(from, { text: `Reply to a View-Once photo with \`${config.prefix}vv\`.` },)
+816:       { quoted: msg }
+817: 
+818:     return;
+819:   }
+820: 
+821:   try {
+822:     let buffer = null;
+823:     let captionText = "";
+824:     if (imgMsg && hasDownloadableMedia(imgMsg)) {
+825:       buffer = await safeDownloadImage(imgMsg);
+826:       captionText = imgMsg.caption ? `\nCaption: ${imgMsg.caption}` : "";
+827:     } else if ((quotedId && viewOnceCache.has(quotedId)) || viewOnceCache.has("latest:" + from)) {
+828:       const cached = (quotedId && viewOnceCache.get(quotedId)) || viewOnceCache.get("latest:" + from);
+829:       buffer = cached.buffer;
+830:       captionText = cached.caption ? `\nCaption: ${cached.caption}` : "";
+831:     } else {
+832:       throw new Error("View-once media already expired or has no directPath");
+833:     }
+834: 
+835:     await sock.sendMessage(
+836:       from,
+837:       {
+838:         image: buffer,
+839:         caption: `🔓 *Unlocked View-Once Photo*${captionText}`
+840:       },
+841:       { quoted: msg }
+842: 
+843:   } catch (err) {
+844:     console.error("[VV FULL ERROR]:", err);
+845:     await sock.sendMessage(from, { text: `❌ Failed to unlock photo: ${err.message}` }, { quoted: msg });
+846:   }
+847: }
+848: 
+849: async function handleSaveCommand(sock, msg, from) {
+850:   const ctx = getContextInfo(msg);
+851:   const quotedStanzaId = ctx?.stanzaId || "";
+852:   const quotedRemoteJid = ctx?.remoteJid || "";
+853:   const quotedParticipant = ctx?.participant || "";
+854: 
+855:   const isStatusReply =
+856:     quotedRemoteJid === "status@broadcast" ||
+857:     (quotedStanzaId && statusMediaCache.has(quotedStanzaId));
+858: 
+859:   if (isStatusReply) {
+860:     const cachedStatus = quotedStanzaId ? statusMediaCache.get(quotedStanzaId) : null;
+861:     const posterChatJid =
+862:       toUserJid(cachedStatus?.senderJid) ||
+863:       toUserJid(quotedParticipant) ||
+864:       (from !== "status@broadcast" ? from : null);
+865: 
+866:     if (!posterChatJid) {
+867:       await sock.sendMessage(from, { text: `⚠️ Status poster chat eka hoyaganna bauna.`},)
+868:         { quoted: msg }
+869: 
+870:       return;
+871:     }
+872: 
+873:     if (cachedStatus?.type === "image" && cachedStatus.buffer) {
+874:       const fileName = `status_${Date.now()}.jpg`;
+875:       fs.writeFileSync(path.join(SAVED_PHOTO_DIR, fileName), cachedStatus.buffer);
+876:       await sock.sendMessage(posterChatJid, {
+877:         image: cachedStatus.buffer,
+878:         caption: cachedStatus.caption ? `✨ *Status Saved*\n\n${cachedStatus.caption}` : `✨ *Status Saved*`
+879:       });
+880:       return;
+881:     }
+882: 
+883:     if (cachedStatus?.type === "video" && cachedStatus.buffer) {
+884:       const fileName = `status_${Date.now()}.mp4`;
+885:       fs.writeFileSync(path.join(SAVED_VIDEO_DIR, fileName), cachedStatus.buffer);
+886:       await sock.sendMessage(posterChatJid, {
+887:         video: cachedStatus.buffer,
+888:         caption: cachedStatus.caption ? `✨ *Status Saved*\n\n${cachedStatus.caption}` : `✨ *Status Saved*`
+889:       });
+890:       return;
+891:     }
+892: 
+893:     if (ctx?.quotedMessage) {
+894:       const qImg = findImageMessage(ctx.quotedMessage);
+895:       const qVid = findVideoMessage(ctx.quotedMessage);
+896:       if (qImg) {
+897:         const stream = await downloadContentFromMessage(qImg, "image");
+898:         const buffer = await streamToBuffer(stream);
+899:         const fileName = `status_${Date.now()}.jpg`;
+900:         fs.writeFileSync(path.join(SAVED_PHOTO_DIR, fileName), buffer);
+901:         await sock.sendMessage(posterChatJid, {
+902:           image: buffer,
+903:           caption: qImg.caption ? `✨ *Status Saved*\n\n${qImg.caption}` : `✨ *Status Saved*`
+904:         });
+905:         return;
+906:       }
+907:       if (qVid) {
+908:         const stream = await downloadContentFromMessage(qVid, "video");
+909:         const buffer = await streamToBuffer(stream);
+910:         const fileName = `status_${Date.now()}.mp4`;
+911:         fs.writeFileSync(path.join(SAVED_VIDEO_DIR, fileName), buffer);
+912:         await sock.sendMessage(posterChatJid, {
+913:           video: buffer,
+914:           caption: qVid.caption ? `✨ *Status Saved*\n\n${qVid.caption}` : `✨ *Status Saved*`
+915:         });
+916:         return;
+917:       }
+918:     }
+919: 
+920:     await sock.sendMessage(posterChatJid, { text: `⚠️ Status media eka cache wela thibune na — status eka open karala aye \`save\` gahanna.`})
+921: 
+922:     return;
+923:   }
+924: 
+925:   const targetImg = getQuotedImageMessage(msg) || findImageMessage(msg.message);
+926:   if (!targetImg) {
+927:     await sock.sendMessage(
+928:       from,
+929:       { text: `Reply to a status or photo with \`save\` / \`${config.prefix}save\`.`) },
+930:       { quoted: msg }
+931: 
+932:     return;
+933:   }
+934: 
+935:   try {
+936:     const stream = await downloadContentFromMessage(targetImg, "image");
+937:     const buffer = await streamToBuffer(stream);
+938:     const fileName = `smoki_${Date.now()}.jpg`;
+939:     const fullPath = path.join(SAVED_PHOTO_DIR, fileName);
+940:     fs.writeFileSync(fullPath, buffer);
+941: 
+942:     await sock.sendMessage(
+943:       from,
+944:       {
+945:         image: buffer,
+946:         caption: `💾 *Photo Saved!*\nFile: \`${fileName}\`\nFolder: \`./saved_photos\``
+947:       },
+948:       { quoted: msg }
+949: 
+950:   } catch (err) {
+951:     console.error("[SAVE ERROR]:", err.message);
+952:     await sock.sendMessage(from, { text: `❌ Failed to save photo: ${err.message}` }, { quoted: msg });
+953:   }
+954: }
+955: 
+956: function detectLanguageStyle(text) {
+957:   if (/[\u0D80-\u0DFF]/.test(text)) {
+958:     return "sinhala";
+959:   }
+960: 
+961:   const lower = text.toLowerCase().trim();
+962:   const singlishMarkers = [
+963:     "kohomada", "mokada", "monawada", "monavada", "ai", "ay", "ane", "ban", "machan",
+964:     "mcn", "ekak", "eka", "meka", "oya", "oyata", "mama", "mage", "mata", "neda", "ne",
+965:     "dan", "heta", "ada", "innawa", "innava", "karanna", "karamu", "denna", "ganna",
+966:     "balanna", "puluwan", "puluwanda", "ba", "baha", "hodai", "hondai", "kanna", "bonna",
+967:     "ennam", "yannam", "thiyenawa", "thiyenava", "naha", "na", "kawda", "koheda", "katha",
+968:     "aa", "ah", "pky", "ado", "bn", "ela", "hari", "ow", "naa", "mokakda", "kamak na", "sududa"
+969:   ];
+970: 
+971:   const words = lower.split(/[^a-z]+/).filter(Boolean);
+972:   if (words.some((w) => singlishMarkers.includes(w))) {
+973:     return "singlish";
+974:   }
+975: 
+976:   const englishMarkers = [
+977:     "hi", "hello", "hey", "ok", "okay", "yes", "no", "thanks", "thank",
+978:     "what", "why", "how", "who", "where", "are", "you", "u", "crazy", "good", "morning", "night"
+979:   ];
+980:   if (words.some((w) => englishMarkers.includes(w))) {
+981:     return "english";
+982:   }
+983: 
+984:   return "singlish";
+985: }
+986: 
+987: function pushHistory(jid, role, text) {
+988:   const prev = chatHistory.get(jid) || [];
+989:   prev.push({ role, text });
+990:   if (prev.length > 8) {
+991:     prev.splice(0, prev.length - 8);
+992:   }
+993:   chatHistory.set(jid, prev);
+994: }
+995: 
+996: async function callGeminiCustom(promptText, customSystemInstruction = null) {
+997:   const apiKey = (config.geminiApiKey || "").trim();
+998:   if (!apiKey) {
+999:     return "⚠️ AI walata `config.js` eke `geminiApiKey` ekak danna one.";
+1000:   }
+1001: 
+1002:   const modelsToTry = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
+1003:   for (const model of modelsToTry) {
+1004:     try {
+1005:       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+1006:       const payload = {
+1007:         contents: [{ role: "user", parts: [{ text: promptText}] }]
+1008:       };
+1009:       if (customSystemInstruction) {
+1010:         payload.systemInstruction = { parts: [{ text: customSystemInstruction}] };
+1011:       }
+1012: 
+1013:       const res = await fetch(url, {
+1014:         method: "POST",
+1015:         headers: {
+1016:           "Content-Type": "application/json",
+1017:           "x-goog-api-key": apiKey
+1018:         },
+1019:         body: JSON.stringify(payload)
+1020:       });
+1021: 
+1022:       if (res.ok) {
+1023:         const data = await res.json();
+1024:         const out = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+1025:         if (out) return out;
+1026:       } else {
+1027:         const errText = await res.text();
+1028:         console.error(`[AI_API ${model} ${res.status}]:`, errText.slice(0, 200));
+1029:       }
+1030:     } catch (err) {
+1031:       console.error(`[AI_API ${model} ERROR]:`, err.message);
+1032:     }
+1033:   }
+1034: 
+1035:   return "AI response ganna podi awulak una — tikakin aye try karanna.";
+1036: }
+1037: 
+1038: async function generateAiReply(jid, userText) {
+1039:   const apiKey = (config.geminiApiKey || "").trim();
+1040:   if (!apiKey) {
+1041:     return "⚠️ AI reply walata `config.js` eke `geminiApiKey` ekak danna one.";
+1042:   }
+1043: 
+1044:   const style = detectLanguageStyle(userText);
+1045:   const langInstruction =
+1046:     style === "sinhala"
+1047:       ? "Write the reply strictly in natural Sinhala script matching the user's message."
+1048:       : style === "singlish"
+1049:       ? "Write the reply strictly in natural Singlish (Sinhala written in Latin letters, like everyday WhatsApp chat in Sri Lanka) matching the user's message."
+1050:       : "Write the reply in natural English matching the user's message.";
+1051: 
+1052:   const history = chatHistory.get(jid) || [];
+1053:   const contents = history.map((item) => ({
+1054:     role: item.role === "assistant" ? "model" : "user",
+1055:     parts: [{ text: item.text}]
+1056:   }));
+1057: 
+1058:   contents.push({
+1059:     role: "user",
+1060:     parts: [{ text: userText}]
+1061:   });
+1062: 
+1063:   const systemInstruction = [
+1064:     `You are ${config.botName}, a WhatsApp assistant owned by ${config.ownerName}.`,
+1065:     langInstruction,
+1066:     `Respond directly and naturally to the user's latest message using the conversation history if relevant.`,
+1067:     `Keep replies concise (1-2 sentences) and natural for WhatsApp chat.`
+1068:   ].join(" ");
+1069: 
+1070:   const modelsToTry = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
+1071:   for (const model of modelsToTry) {
+1072:     try {
+1073:       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+1074:       const res = await fetch(url, {
+1075:         method: "POST",
+1076:         headers: {
+1077:           "Content-Type": "application/json",
+1078:           "x-goog-api-key": apiKey
+1079:         },
+1080:         body: JSON.stringify({
+1081:           systemInstruction: {
+1082:             parts: [{ text: systemInstruction}]
+1083:           },
+1084:           contents
+1085:         })
+1086:       });
+1087: 
+1088:       if (res.ok) {
+1089:         const data = await res.json();
+1090:         const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+1091:         if (reply) {
+1092:           pushHistory(jid, "user", userText);
+1093:           pushHistory(jid, "assistant", reply);
+1094:           return reply;
+1095:         }
+1096:       } else {
+1097:         const errText = await res.text();
+1098:         console.error(`[AI_API ${model} ${res.status}]:`, errText.slice(0, 200));
+1099:       }
+1100:     } catch (err) {
+1101:       console.error(`[AI_API ${model} ERROR]:`, err.message);
+1102:     }
+1103:   }
+1104: 
+1105:   return "AI reply ganna podi awulak una — tikakin aye try karanna.";
+1106: }
+1107: 
+1108: function shouldTriggerGroupAi(sock, msg, body) {
+1109:   if (!botSettings.aiGroups) return false;
+1110:   const botNum = normalizeUserId(sock?.user?.id || "");
+1111:   const botLidNum = normalizeUserId(sock?.user?.lid || "");
+1112:   const mentions =
+1113:     msg.message?.extendedTextMessage?.contextInfo?.mentionedJid ||
+1114:     msg.message?.imageMessage?.contextInfo?.mentionedJid ||
+1115:     [];
+1116: 
+1117:   const mentionedBot = mentions.some((jid) => {
+1118:     const n = normalizeUserId(jid);
+1119:     return n && (n === botNum || n === botLidNum);
+1120:   });
+1121: 
+1122:   const quotedSenderNum = normalizeUserId(
+1123:     msg.message?.extendedTextMessage?.contextInfo?.participant || ""
+1124: 
+1125:   const repliedToBot =
+1126:     Boolean(quotedSenderNum) &&
+1127:     (quotedSenderNum === botNum || quotedSenderNum === botLidNum);
+1128: 
+1129:   const calledByName = body.toLowerCase().includes(config.botName.toLowerCase());
+1130: 
+1131:   return mentionedBot || repliedToBot || calledByName;
+1132: }
+1133: 
+1134: function containsLink(text = "") {
+1135:   return /(https?:\/\/\S+|www\.\S+|chat\.whatsapp\.com\/\S+|t\.me\/\S+)/i.test(text);
+1136: }
+1137: 
+1138: function formatSettingsMenu(prefix, s) {
+1139:   const onOff = (v) => (v ? "ON ✅" : "OFF ❌");
+1140:   return [
+1141:     `╭─〔 ⚙️ *${config.botName.toUpperCase()} SETTINGS* 〕`,
+1142:     `│`,
+1143:     `│ 1. *online* (Always Online): ${onOff(Boolean(s.alwaysOnline))}`,
+1144:     `│ 2. *viewonce* (View Once Save): ${onOff(Boolean(s.viewOnce))}`,
+1145:     `│ 3. *voself* (View Once to Self): ${onOff(Boolean(s.viewOnceSelf))}`,
+1146:     `│ 4. *statusseen* (Auto Status Seen): ${onOff(Boolean(s.autoStatusSeen))}`,
+1147:     `│ 5. *autoread* (Auto Read): ${onOff(Boolean(s.autoRead))}`,
+1148:     `│ 6. *typing* (AI Typing): ${onOff(Boolean(s.typingIndicator))}`,
+1149:     `│ 7. *aireply* (AI DM Reply): ${onOff(Boolean(s.aiReply))}`,
+1150:     `│ 8. *aigroups* (AI Group Reply): ${onOff(Boolean(s.aiGroups))}`,
+1151:     `│ 9. *antidelete* (Anti-Delete): ${onOff(Boolean(s.antiDelete))}`,
+1152:     `│ 10. *antilink* (Group Anti-Link): ${onOff(Boolean(s.antiLink))}`,
+1153:     `│ 11. *welcome* (Group Welcome): ${onOff(Boolean(s.welcomeMsg))}`,
+1154:     `│ 12. *public* (Public Menu View): ${onOff(Boolean(s.publicMode))}`,
+1155:     `│`,
+1156:     `╰────────────────────────`,
+1157:     `Use: \`${prefix}set <name> <on|off>\``
+1158:   ].join("\n");
+1159: }
+1160: 
+1161: function resolveSettingKey(rawKey) {
+1162:   const cleaned = (rawKey || "").toLowerCase().replace(/[^a-z]/g, "");
+1163:   const map = {
+1164:     online: "alwaysOnline",
+1165:     alwaysonline: "alwaysOnline",
+1166:     viewonce: "viewOnce",
+1167:     vo: "viewOnce",
+1168:     voself: "viewOnceSelf",
+1169:     viewonceself: "viewOnceSelf",
+1170:     statusseen: "autoStatusSeen",
+1171:     status: "autoStatusSeen",
+1172:     autostatusseen: "autoStatusSeen",
+1173:     autoread: "autoRead",
+1174:     read: "autoRead",
+1175:     typing: "typingIndicator",
+1176:     typingindicator: "typingIndicator",
+1177:     aireply: "aiReply",
+1178:     ai: "aiReply",
+1179:     autoreply: "aiReply",
+1180:     aigroups: "aiGroups",
+1181:     aigroup: "aiGroups",
+1182:     antidelete: "antiDelete",
+1183:     ad: "antiDelete",
+1184:     antilink: "antiLink",
+1185:     al: "antiLink",
+1186:     welcome: "welcomeMsg",
+1187:     welcomemsg: "welcomeMsg",
+1188:     public: "publicMode",
+1189:     publicmode: "publicMode",
+1190:     private: "publicMode"
+1191:   };
+1192:   return map[cleaned] || null;
+1193: }
+1194: 
+1195: async function startBot() {
+1196:   const { state, saveCreds } = await useMultiFileAuthState("./auth_session");
+1197:   const { version } = await fetchLatestBaileysVersion();
+1198: 
+1199:   const sock = makeWASocket({
+1200:     version,
+1201:     logger: pino({ level: "silent" }),
+1202:     auth: state,
+1203:     printQRInTerminal: false,
+1204:     browser: ["Ubuntu", "Chrome", "20.0.04"]
+1205:   });
+1206: 
+1207:   sock.ev.on("creds.update", saveCreds);
+1208: 
+1209:   if (config.usePairingCode && !sock.authState.creds.registered) {
+1210:     let num = (config.phoneNumber || "").replace(/[^0-9]/g, "");
+1211:     if (!num) {
+1212:       num = (await question("Enter WhatsApp number (e.g. 947XXXXXXXX): ")).replace(/[^0-9]/g, "");
+1213:     }
+1214:     setTimeout(async () => {
+1215:       try {
+1216:         const code = await sock.requestPairingCode(num);
+1217:         console.log(`\nPAIRING CODE (${config.botName}): ${code}\n`);
+1218:       } catch (err) {
+1219:         console.error("Pairing code error:", err.message);
+1220:       }
+1221:     }, 3000);
+1222:   }
+1223: 
+1224:   sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
+1225:     if (connection === "open") {
+1226:       console.log(`✅ ${config.botName} connected to WhatsApp!`);
+1227:       startAlwaysOnline(sock);
+1228:     }
+1229: 
+1230:     if (connection === "close") {
+1231:       if (onlineInterval) {
+1232:         clearInterval(onlineInterval);
+1233:         onlineInterval = null;
+1234:       }
+1235:       const statusCode = lastDisconnect?.error?.output?.statusCode;
+1236:       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+1237:       console.log(`Connection closed (${statusCode}). Reconnecting: ${shouldReconnect}`);
+1238:       if (shouldReconnect) {
+1239:         startBot();
+1240:       } else {
+1241:         console.log("Logged out. Delete ./auth_session folder to link again.");
+1242:       }
+1243:     }
+1244:   });
+1245: 
+1246:   sock.ev.on("messages.update", async (updates) => {
+1247:     await handleAntiDelete(sock, updates);
+1248:   });
+1249: 
+1250:   sock.ev.on("group-participants.update", async ({ id, participants, action }) => {
+1251:     if (!botSettings.welcomeMsg || action !== "add" || !participants?.length) return;
+1252:     if (isChatBlocked(id)) return;
+1253:     try {
+1254:       const mentionsText = participants.map((jid) => `@${jid.split("@")[0]}`).join(", ");
+1255:       await sock.sendMessage(id, { text: `👋 Welcome ${mentionsText} to the group! I'm *${config.botName}*.`,)
+1256:         mentions: participants) });
+1257:     } catch (err) {
+1258:       console.error("[WELCOME ERROR]:", err.message);
+1259:     }
+1260:   });
+1261: 
+1262:   sock.ev.on("messages.upsert", async ({ messages, type }) => {
+1263:     if (type !== "notify") return;
+1264:     const msg = messages?.[0];
+1265:     if (!msg?.message) return;
+1266: 
+1267:     const from = msg.key.remoteJid;
+1268: 
+1269:     if (from === "status@broadcast") {
+1270:       await cacheStatusMessage(msg);
+1271:       if (botSettings.autoStatusSeen && msg.key) {
+1272:         try {
+1273:           await sock.readMessages([msg.key]);
+1274:         } catch (err) {
+1275:           console.error("[STATUS_SEEN ERROR]:", err.message);
+1276:         }
+1277:       }
+1278:       return;
+1279:     }
+1280: 
+1281:     const blocked = isChatBlocked(from);
+1282: 
+1283:     if (!blocked && botSettings.autoRead && !msg.key.fromMe && msg.key) {
+1284:       try {
+1285:         await sock.readMessages([msg.key]);
+1286:       } catch {}
+1287:     }
+1288: 
+1289:     await cacheIncomingMessage(msg, from);
+1290:     await cacheViewOnceMedia(msg);
+1291:     await handleViewOnceAutoForward(sock, msg, from);
+1292: 
+1293:     const body = extractText(msg.message).trim();
+1294:     const lowerBody = body.toLowerCase();
+1295:     const isLinked = isLinkedAccountUser(sock, msg);
+1296: 
+1297:     const isPlainCommandTrigger =
+1298:       isLinked &&
+1299:       (lowerBody === "menu" ||
+1300:         lowerBody === "save" ||
+1301:         lowerBody === "sv" ||
+1302:         lowerBody === "blockchat" ||
+1303:         lowerBody.startsWith("blockchat ") ||
+1304:         lowerBody === "bc" ||
+1305:         lowerBody.startsWith("bc ") ||
+1306:         lowerBody === "unblockchat" ||
+1307:         lowerBody.startsWith("unblockchat ") ||
+1308:         lowerBody === "ubc" ||
+1309:         lowerBody.startsWith("ubc "));
+1310: 
+1311:     const isPublicMenuRequest =
+1312:       !blocked &&
+1313:       !isLinked &&
+1314:       botSettings.publicMode &&
+1315:       (lowerBody === "menu" || lowerBody === `${config.prefix}menu`);
+1316: 
+1317:     if (isPublicMenuRequest) {
+1318:       try {
+1319:         await sendStyledMenu(sock, from, msg);
+1320:       } catch (err) {
+1321:         console.error("[PUBLIC_MENU ERROR]:", err.message);
+1322:       }
+1323:       return;
+1324:     }
+1325: 
+1326:     if (body.startsWith(config.prefix) || isPlainCommandTrigger) {
+1327:       if (!isLinked) {
+1328:         return;
+1329:       }
+1330: 
+1331:       const rawCmdText = body.startsWith(config.prefix)
+1332:         ? body.slice(config.prefix.length).trim()
+1333:         : body.trim();
+1334:       const args = rawCmdText.split(/\s+/);
+1335:       const command = (args.shift() || "").toLowerCase();
+1336: 
+1337:       try {
+1338:         if (command === "ping") {
+1339:           await sock.sendMessage(from, { text: `Pong! *${config.botName}* is online.` }, { quoted: msg });
+1340:         } else if (command === "alive") {
+1341:           const aliveText = buildPrettyAlive(config.prefix, formatUptime(Date.now() - startTime));
+1342:           await sock.sendMessage(from, { text: aliveText}, { quoted: msg });
+1343:         } else if (command === "menu" || command === "help") {
+1344:           await sendStyledMenu(sock, from, msg);
+1345:         } else if (command === "say") {
+1346:           const textToSay = args.join(" ");
+1347:           if (!textToSay) {
+1348:             await sock.sendMessage(from, { text: `Usage: ${config.prefix}say hello` }, { quoted: msg });
+1349:             return;
+1350:           }
+1351:           await sock.sendMessage(from, { text: textToSay}, { quoted: msg });
+1352:         } else if (command === "save" || command === "sv") {
+1353:           await handleSaveCommand(sock, msg, from);
+1354:         } else if (command === "sticker" || command === "s") {
+1355:           await handlePhotoToSticker(sock, msg, from);
+1356:         } else if (command === "toimg" || command === "photo" || command === "toimage") {
+1357:           await handleStickerToPhoto(sock, msg, from);
+1358:         } else if (command === "vv") {
+1359:           await handleManualVvCommand(sock, msg, from);
+1360:         } else if (command === "ai" || command === "ask") {
+1361:           const prompt = args.join(" ") || getQuotedText(msg);
+1362:           if (!prompt) {
+1363:             await sock.sendMessage(from, { text: `Usage: \`${config.prefix}ai <question>\`` }, { quoted: msg });
+1364:             return;
+1365:           }
+1366:           if (botSettings.typingIndicator) await sock.sendPresenceUpdate("composing", from);
+1367:           const ans = await generateAiReply(from, prompt);
+1368:           await sock.sendMessage(from, { text: ans}, { quoted: msg });
+1369:           if (botSettings.typingIndicator) await sock.sendPresenceUpdate("paused", from);
+1370:         } else if (command === "clear" || command === "resetai") {
+1371:           chatHistory.delete(from);
+1372:           await sock.sendMessage(from, { text: `🧹 AI conversation memory cleared for this chat.`}, { quoted: msg });
+1373:         } else if (command === "tr" || command === "translate") {
+1374:           const targetLang = (args[0] || "sinhala").trim();
+1375:           const sourceText = args.slice(1).join(" ").trim() || getQuotedText(msg);
+1376:           if (!sourceText) {
+1377:             await sock.sendMessage(from, { text: withPoweredBy(`Usage: \`${config.prefix}tr sinhala <text>\` (or reply to a message)`) },)
+1378:               { quoted: msg }
+1379: 
+1380:             return;
+1381:           }
+1382:           if (botSettings.typingIndicator) await sock.sendPresenceUpdate("composing", from);
+1383:           const translated = await callGeminiCustom(
+1384:             sourceText,
+1385:             `Translate the following text accurately into ${targetLang}. Return only the translated text.`
+1386: 
+1387:           await sock.sendMessage(from, { text: translated}, { quoted: msg });
+1388:           if (botSettings.typingIndicator) await sock.sendPresenceUpdate("paused", from);
+1389:         } else if (command === "sum" || command === "summarize") {
+1390:           const sourceText = args.join(" ").trim() || getQuotedText(msg);
+1391:           if (!sourceText) {
+1392:             await sock.sendMessage(from, { text: `Reply to a message or type text with \`${config.prefix}sum\`.` },)
+1393:               { quoted: msg }
+1394: 
+1395:             return;
+1396:           }
+1397:           if (botSettings.typingIndicator) await sock.sendPresenceUpdate("composing", from);
+1398:           const summary = await callGeminiCustom(
+1399:             sourceText,
+1400:             `Summarize the following text concisely in the same language style as the input.`
+1401: 
+1402:           await sock.sendMessage(from, { text: `📝 *Summary*\n\n${summary}` }, { quoted: msg });
+1403:           if (botSettings.typingIndicator) await sock.sendPresenceUpdate("paused", from);
+1404:         } else if (command === "yt" || command === "youtube") {
+1405:           const query = args.join(" ").trim() || getQuotedText(msg);
+1406:           if (!query) {
+1407:             await sock.sendMessage(from, { text: withPoweredBy(`Usage: \`${config.prefix}yt <search text>\` (e.g. \`${config.prefix}yt sinhala songs\`)`) },)
+1408:               { quoted: msg }
+1409: 
+1410:             return;
+1411:           }
+1412:           if (botSettings.typingIndicator) await sock.sendPresenceUpdate("composing", from);
+1413:           const videos = await searchYouTubeVideos(query, 5);
+1414:           if (botSettings.typingIndicator) await sock.sendPresenceUpdate("paused", from);
+1415: 
+1416:           if (!videos.length) {
+1417:             await sock.sendMessage(from, { text: `⚠️ No YouTube results found for: *${query}*` },)
+1418:               { quoted: msg }
+1419: 
+1420:             return;
+1421:           }
+1422: 
+1423:           const lines = [
+1424:             `🎬 *YouTube Search:* _${query}_`,
+1425:             ""
+1426:           ];
+1427:           videos.forEach((v, idx) => {
+1428:             lines.push(`*${idx + 1}. ${v.title}*`);
+1429:             if (v.channel || v.duration) {
+1430:               lines.push(`📺 ${v.channel}${v.duration ? ` • ⏱️ ${v.duration}` : ""}`);
+1431:             }
+1432:             lines.push(`🔗 ${v.url}`);
+1433:             lines.push("");
+1434:           });
+1435: 
+1436:           await sock.sendMessage(from, { text: withPoweredBy(lines.join("\n").trim()) }, { quoted: msg });
+1437:         } else if (command === "dp" || command === "getpp") {
+1438:           const ctx = getContextInfo(msg);
+1439:           const mentioned = ctx?.mentionedJid?.[0];
+1440:           const quotedSender = ctx?.participant;
+1441:           const targetJid = mentioned || quotedSender || from;
+1442:           try {
+1443:             const ppUrl = await sock.profilePictureUrl(targetJid, "image");
+1444:             await sock.sendMessage(
+1445:               from,
+1446:               {
+1447:                 image: { url: ppUrl },
+1448:                 caption: `🖼️ *Profile Picture*\nTarget: \`${targetJid}\``
+1449:               },
+1450:               { quoted: msg }
+1451: 
+1452:           } catch {
+1453:             await sock.sendMessage(from, { text: `⚠️ Profile picture not available or private.`}, { quoted: msg });
+1454:           }
+1455:         } else if (command === "del" || command === "delete") {
+1456:           const ctx = getContextInfo(msg);
+1457:           if (!ctx?.stanzaId) {
+1458:             await sock.sendMessage(from, { text: `Reply to a message with \`${config.prefix}del\`.` }, { quoted: msg });
+1459:             return;
+1460:           }
+1461:           const delKey = {
+1462:             remoteJid: from,
+1463:             fromMe: ctx.participant ? normalizeUserId(ctx.participant) === normalizeUserId(sock?.user?.id || "") : true,
+1464:             id: ctx.stanzaId,
+1465:             ...(ctx.participant ? { participant: ctx.participant } : {})
+1466:           };
+1467:           await sock.sendMessage(from, { delete: delKey });
+1468:         } else if (command === "jid") {
+1469:           const ctx = getContextInfo(msg);
+1470:           const quotedUser = ctx?.participant;
+1471:           const lines = [`💬 *Chat JID:* \`${from}\``];
+1472:           if (quotedUser) lines.push(`👤 *Replied User:* \`${quotedUser}\``);
+1473:           await sock.sendMessage(from, { text: withPoweredBy(lines.join("\n")) }, { quoted: msg });
+1474:         } else if (command === "restart") {
+1475:           await sock.sendMessage(from, { text: `🔄 Restarting *${config.botName}*...` }, { quoted: msg });
+1476:           setTimeout(() => process.exit(0), 600);
+1477:         } else if (command === "tagall") {
+1478:           if (!from.endsWith("@g.us")) {
+1479:             await sock.sendMessage(from, { text: `This command only works in groups.`}, { quoted: msg });
+1480:             return;
+1481:           }
+1482:           const metadata = await sock.groupMetadata(from);
+1483:           const participants = metadata.participants.map((p) => p.id);
+1484:           const note = args.join(" ") || "Attention everyone!";
+1485:           const mentionsList = participants.map((jid) => `• @${jid.split("@")[0]}`).join("\n");
+1486:           await sock.sendMessage(from, { text: `📣 *${note}*\n\n${mentionsList}`,)
+1487:               mentions: participants) },
+1488:             { quoted: msg }
+1489: 
+1490:         } else if (command === "blockchat" || command === "bc") {
+1491:           const targetJid = normalizeChatJid(args[0], from);
+1492:           if (targetJid && !isChatBlocked(targetJid)) {
+1493:             blockedChats = saveBlockedChats([...blockedChats, targetJid]);
+1494:           }
+1495:         } else if (command === "unblockchat" || command === "ubc") {
+1496:           const targetJid = normalizeChatJid(args[0], from);
+1497:           if (targetJid) {
+1498:             const targetNum = normalizeUserId(targetJid);
+1499:             blockedChats = saveBlockedChats(
+1500:               blockedChats.filter((b) => b !== targetJid && (!targetNum || normalizeUserId(b) !== targetNum))
+1501: 
+1502:           }
+1503:         } else if (command === "blocked" || command === "blocklist") {
+1504:           if (!blockedChats.length) {
+1505:             await sock.sendMessage(from, { text: `✅ No chats are currently blocked.`}, { quoted: msg });
+1506:             return;
+1507:           }
+1508:           const lines = blockedChats.map((jid, i) => `${i + 1}. \`${jid}\``).join("\n");
+1509:           await sock.sendMessage(from, { text: withPoweredBy(`🚫 *Blocked Chats (${blockedChats.length) })*\n\n${lines}` }, { quoted: msg });
+1510:         } else if (command === "settings" || command === "setting") {
+1511:           await sock.sendMessage(from, { text: withPoweredBy(formatSettingsMenu(config.prefix, botSettings)) }, { quoted: msg });
+1512:         } else if (command === "set") {
+1513:           const targetKey = resolveSettingKey(args[0]);
+1514:           const valArg = (args[1] || "").toLowerCase();
+1515: 
+1516:           if (!targetKey || !["on", "off"].includes(valArg)) {
+1517:             await sock.sendMessage(from, { text: withPoweredBy(formatSettingsMenu(config.prefix, botSettings)) },)
+1518:               { quoted: msg }
+1519: 
+1520:             return;
+1521:           }
+1522: 
+1523:           let boolVal = valArg === "on";
+1524:           if ((args[0] || "").toLowerCase() === "private") {
+1525:             boolVal = !boolVal;
+1526:           }
+1527: 
+1528:           botSettings = saveSettings({ ...botSettings, [targetKey]: boolVal });
+1529: 
+1530:           if (targetKey === "alwaysOnline") {
+1531:             if (boolVal) {
+1532:               startAlwaysOnline(sock);
+1533:             } else if (onlineInterval) {
+1534:               clearInterval(onlineInterval);
+1535:               onlineInterval = null;
+1536:             }
+1537:           }
+1538: 
+1539:           await sock.sendMessage(from, { text: withPoweredBy(`✅ Updated *${args[0]}* -> *${valArg.toUpperCase()}*\n\n` + formatSettingsMenu(config.prefix, botSettings)) },)
+1540:             { quoted: msg }
+1541: 
+1542:         }
+1543:       } catch (err) {
+1544:         console.error("[CMD ERROR]:", err);
+1545:         await sock.sendMessage(from, { text: `❌ Command error: ${err.message}` }, { quoted: msg }).catch(() => {});
+1546:       }
+1547:       return;
+1548:     }
+1549: 
+1550:     if (blocked) {
+1551:       return;
+1552:     }
+1553: 
+1554:     if (
+1555:       botSettings.antiLink &&
+1556:       from.endsWith("@g.us") &&
+1557:       !isLinkedAccountUser(sock, msg) &&
+1558:       containsLink(body)
+1559:     ) {
+1560:       const senderJid = msg.key.participant || from;
+1561:       try {
+1562:         await sock.sendMessage(from, { text: withPoweredBy(`⚠️ @${senderJid.split("@")[0]} links are not allowed here!`,))
+1563:             mentions: [senderJid]) },
+1564:           { quoted: msg }
+1565: 
+1566:       } catch {}
+1567:       return;
+1568:     }
+1569: 
+1570:     const isGroup = from.endsWith("@g.us");
+1571:     const shouldReplyInDm = !isGroup && botSettings.aiReply;
+1572:     const shouldReplyInGroup = isGroup && shouldTriggerGroupAi(sock, msg, body);
+1573: 
+1574:     if (!msg.key.fromMe && body && (shouldReplyInDm || shouldReplyInGroup)) {
+1575:       try {
+1576:         if (botSettings.typingIndicator) {
+1577:           await sock.sendPresenceUpdate("composing", from);
+1578:         }
+1579:         const aiText = await generateAiReply(from, body);
+1580:         await sock.sendMessage(from, { text: aiText}, { quoted: msg });
+1581:         if (botSettings.typingIndicator) {
+1582:           await sock.sendPresenceUpdate("paused", from);
+1583:         }
+1584:       } catch (err) {
+1585:         console.error("[AI_REPLY ERROR]:", err.message);
+1586:       }
+1587:     }
+1588:   });
+1589: }
+1590: 
+1591: startBot();
+1592: 

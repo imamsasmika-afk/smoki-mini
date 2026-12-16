@@ -1,0 +1,14 @@
+{
+  "alwaysOnline": true,
+  "viewOnce": true,
+  "viewOnceSelf": false,
+  "autoStatusSeen": true,
+  "autoRead": false,
+  "typingIndicator": true,
+  "aiReply": true,
+  "aiGroups": false,
+  "antiDelete": true,
+  "antiLink": false,
+  "welcomeMsg": false,
+  "publicMode": true
+}
